@@ -121,7 +121,7 @@ func telegramError(err error) error {
 }
 
 func (b *Backend) peer(chat int64) (source, error) {
-	s := b.sources[chat]
+	s, _ := b.getSource(chat)
 	if s.peer == nil {
 		return s, httpapi.ErrUnavailable
 	}
@@ -182,7 +182,8 @@ func (b *Backend) page(ctx context.Context, chat int64, topic, before int, respo
 		if !ok || dialogID(m.PeerID) != chat {
 			continue
 		}
-		msg := normalize(m, b.sources[chat].forum)
+		src, _ := b.getSource(chat)
+		msg := normalize(m, src.forum)
 		if topic != 0 && msg.TopicID != strconv.Itoa(topic) {
 			continue
 		}
@@ -270,10 +271,11 @@ func (b *Backend) Lookup(ctx context.Context, chat int64, ids []int) ([]client.L
 		return nil, err
 	}
 	results := make([]client.LookupResult, 0, len(ids))
+	src, _ := b.getSource(chat)
 	for _, id := range ids {
 		item := client.LookupResult{ID: strconv.Itoa(id), Status: "missing"}
 		if m := found[id]; m != nil {
-			message := normalize(m, b.sources[chat].forum)
+			message := normalize(m, src.forum)
 			item.Status, item.Message = "found", &message
 		}
 		results = append(results, item)

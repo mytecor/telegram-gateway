@@ -7,9 +7,11 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/mytecor/telegram-gateway/client"
+	"github.com/mytecor/telegram-gateway/internal/httpapi"
 	"github.com/mytecor/telegram-gateway/internal/store"
 
 	"github.com/gotd/td/bin"
@@ -25,8 +27,30 @@ type Backend struct {
 	client  *telegram.Client
 	api     *tg.Client
 	db      *store.Store
+	state   stateStorage
 	account int64
+	mu      sync.RWMutex
 	sources map[int64]source
+}
+
+func (b *Backend) sourceIDs() []int64 {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return slices.Sorted(maps.Keys(b.sources))
+}
+
+func (b *Backend) getSource(chat int64) (source, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	s, ok := b.sources[chat]
+	return s, ok
+}
+
+func (b *Backend) hasSource(chat int64) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	_, ok := b.sources[chat]
+	return ok
 }
 
 type source struct {
@@ -49,17 +73,20 @@ func Serve(ctx context.Context, cfg Config, db *store.Store, ids []int64, ready 
 
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
-	b := &Backend{db: db, sources: make(map[int64]source)}
+	b := &Backend{db: db, state: stateStorage{db.Pool}, sources: make(map[int64]source)}
 	dispatch := b.dispatcher()
-	state := stateStorage{db.Pool}
+	state := b.state
 	runID := decimal(time.Now().UnixNano())
 	resync := func(chat int64, key, reason string) {
-		chats := ids
+		chats := b.sourceIDs()
 		if chat != 0 {
-			if _, ok := b.sources[chat]; !ok {
+			if !b.hasSource(chat) {
 				return
 			}
 			chats = []int64{chat}
+		}
+		if len(chats) == 0 {
+			return
 		}
 		if err := db.Gap(ctx, b.account, chats, key, reason); err != nil {
 			stop(fmt.Errorf("record Telegram gap: %w", err))
@@ -136,13 +163,57 @@ func retryFloodWait() telegram.Middleware {
 	})
 }
 
+func (b *Backend) sourceFromDialog(ctx context.Context, id int64, item dialogs.Elem, dialog *tg.Dialog, storage stateStorage) (source, error) {
+	s := source{
+		chat: client.Chat{ID: decimal(id), AccountID: decimal(b.account)},
+		peer: item.Peer,
+	}
+	switch peer := dialog.Peer.(type) {
+	case *tg.PeerChat:
+		if chat, ok := item.Entities.Chats()[peer.ChatID]; ok {
+			s.chat.Title = chat.Title
+		}
+	case *tg.PeerChannel:
+		if channel, ok := item.Entities.Channels()[peer.ChannelID]; ok {
+			s.chat.Title, s.forum = channel.Title, channel.Forum
+		}
+		input, ok := item.Peer.(*tg.InputPeerChannel)
+		if !ok {
+			return s, fmt.Errorf("no input peer for channel %s", s.chat.ID)
+		}
+		if storage.db != nil {
+			if err := storage.SetChannelAccessHash(ctx, b.account, peer.ChannelID, input.AccessHash); err != nil {
+				return s, err
+			}
+			_, exists, err := storage.GetChannelPts(ctx, b.account, peer.ChannelID)
+			if err != nil {
+				return s, err
+			}
+			if !exists && dialog.Pts > 0 {
+				if err := b.db.Gap(ctx, b.account, []int64{id}, fmt.Sprintf("initial_channel:%d", dialog.Pts), "channel_state_missing"); err != nil {
+					return s, err
+				}
+				if err := storage.SetChannelPts(ctx, b.account, peer.ChannelID, dialog.Pts); err != nil {
+					return s, err
+				}
+			}
+		}
+	}
+	return s, nil
+}
+
 func (b *Backend) discover(ctx context.Context, ids []int64, storage stateStorage) error {
+	b.mu.Lock()
 	for _, id := range ids {
 		s := source{chat: client.Chat{ID: decimal(id), AccountID: decimal(b.account)}}
 		if store.IsBasic(id) {
 			s.peer = &tg.InputPeerChat{ChatID: -id}
 		}
 		b.sources[id] = s
+	}
+	b.mu.Unlock()
+	if len(ids) == 0 {
+		return nil
 	}
 	iter := dialogs.NewQueryBuilder(b.api).GetDialogs().BatchSize(100).Iter()
 	for iter.Next(ctx) {
@@ -152,51 +223,103 @@ func (b *Backend) discover(ctx context.Context, ids []int64, storage stateStorag
 			continue
 		}
 		id := dialogID(dialog.Peer)
-		s, selected := b.sources[id]
-		if !selected {
+		if !b.hasSource(id) {
 			continue
 		}
-		s.peer = item.Peer
-		switch peer := dialog.Peer.(type) {
-		case *tg.PeerChat:
-			if chat, ok := item.Entities.Chats()[peer.ChatID]; ok {
-				s.chat.Title = chat.Title
-			}
-		case *tg.PeerChannel:
-			if channel, ok := item.Entities.Channels()[peer.ChannelID]; ok {
-				s.chat.Title, s.forum = channel.Title, channel.Forum
-			}
-			input, ok := item.Peer.(*tg.InputPeerChannel)
-			if !ok {
-				return fmt.Errorf("no input peer for channel %s", s.chat.ID)
-			}
-			if err := storage.SetChannelAccessHash(ctx, b.account, peer.ChannelID, input.AccessHash); err != nil {
-				return err
-			}
-			_, exists, err := storage.GetChannelPts(ctx, b.account, peer.ChannelID)
-			if err != nil {
-				return err
-			}
-			if !exists && dialog.Pts > 0 {
-				if err := b.db.Gap(ctx, b.account, []int64{id}, fmt.Sprintf("initial_channel:%d", dialog.Pts), "channel_state_missing"); err != nil {
-					return err
-				}
-				if err := storage.SetChannelPts(ctx, b.account, peer.ChannelID, dialog.Pts); err != nil {
-					return err
-				}
-			}
+		s, err := b.sourceFromDialog(ctx, id, item, dialog, storage)
+		if err != nil {
+			return err
 		}
+		b.mu.Lock()
 		b.sources[id] = s
+		b.mu.Unlock()
 	}
 	return iter.Err()
 }
 
-func (b *Backend) Chats() []client.Chat {
-	chats := make([]client.Chat, 0, len(b.sources))
-	for _, id := range slices.Sorted(maps.Keys(b.sources)) {
-		chats = append(chats, b.sources[id].chat)
+func (b *Backend) Chats(ctx context.Context, includeDialogs bool) ([]client.Chat, error) {
+	if !includeDialogs {
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		chats := make([]client.Chat, 0, len(b.sources))
+		for _, id := range slices.Sorted(maps.Keys(b.sources)) {
+			chats = append(chats, b.sources[id].chat)
+		}
+		return chats, nil
 	}
-	return chats
+	found := make(map[int64]client.Chat)
+	b.mu.RLock()
+	for id, src := range b.sources {
+		found[id] = src.chat
+	}
+	b.mu.RUnlock()
+	iter := dialogs.NewQueryBuilder(b.api).GetDialogs().BatchSize(100).Iter()
+	for iter.Next(ctx) {
+		item := iter.Value()
+		dialog, ok := item.Dialog.(*tg.Dialog)
+		if !ok {
+			continue
+		}
+		id := dialogID(dialog.Peer)
+		if id >= 0 {
+			continue
+		}
+		chat := client.Chat{ID: decimal(id), AccountID: decimal(b.account)}
+		switch peer := dialog.Peer.(type) {
+		case *tg.PeerChat:
+			if c, ok := item.Entities.Chats()[peer.ChatID]; ok {
+				chat.Title = c.Title
+			}
+		case *tg.PeerChannel:
+			if c, ok := item.Entities.Channels()[peer.ChannelID]; ok {
+				chat.Title = c.Title
+			}
+		}
+		found[id] = chat
+	}
+	if err := iter.Err(); err != nil {
+		return nil, err
+	}
+	chats := make([]client.Chat, 0, len(found))
+	for _, id := range slices.Sorted(maps.Keys(found)) {
+		chats = append(chats, found[id])
+	}
+	return chats, nil
+}
+
+func (b *Backend) Subscribe(ctx context.Context, chatID int64) (client.Chat, error) {
+	if src, ok := b.getSource(chatID); ok && src.peer != nil {
+		return src.chat, nil
+	}
+	iter := dialogs.NewQueryBuilder(b.api).GetDialogs().BatchSize(100).Iter()
+	for iter.Next(ctx) {
+		item := iter.Value()
+		dialog, ok := item.Dialog.(*tg.Dialog)
+		if !ok {
+			continue
+		}
+		if dialogID(dialog.Peer) != chatID {
+			continue
+		}
+		s, err := b.sourceFromDialog(ctx, chatID, item, dialog, b.state)
+		if err != nil {
+			return client.Chat{}, err
+		}
+		b.mu.Lock()
+		b.sources[chatID] = s
+		b.mu.Unlock()
+		return s.chat, nil
+	}
+	if err := iter.Err(); err != nil {
+		return client.Chat{}, telegramError(err)
+	}
+	return client.Chat{}, httpapi.ErrUnavailable
+}
+
+func (b *Backend) Unsubscribe(chatID int64) {
+	b.mu.Lock()
+	delete(b.sources, chatID)
+	b.mu.Unlock()
 }
 
 func (b *Backend) dispatcher() telegram.UpdateHandlerFunc {
@@ -217,7 +340,7 @@ func (b *Backend) dispatcher() telegram.UpdateHandlerFunc {
 				return
 			}
 			chat := dialogID(m.PeerID)
-			src, exists := b.sources[chat]
+			src, exists := b.getSource(chat)
 			if exists {
 				message := normalize(m, src.forum)
 				writes = append(writes, func(w *store.Writer) error {
@@ -239,7 +362,7 @@ func (b *Backend) dispatcher() telegram.UpdateHandlerFunc {
 				writes = append(writes, func(w *store.Writer) error { return w.Delete(b.account, 0, u.Messages) })
 			case *tg.UpdateDeleteChannelMessages:
 				chat := int64(store.ChannelBase) - u.ChannelID
-				if _, exists := b.sources[chat]; exists {
+				if b.hasSource(chat) {
 					writes = append(writes, func(w *store.Writer) error { return w.Delete(b.account, chat, u.Messages) })
 				}
 			}
@@ -267,6 +390,9 @@ type gapAPI struct {
 }
 
 func (g gapAPI) mark(ctx context.Context, chats []int64, key, reason string) error {
+	if len(chats) == 0 {
+		return nil
+	}
 	err := g.backend.db.Gap(ctx, g.backend.account, chats, key, reason)
 	if err != nil {
 		g.stop(fmt.Errorf("record Telegram gap: %w", err))
@@ -277,7 +403,7 @@ func (g gapAPI) mark(ctx context.Context, chats []int64, key, reason string) err
 func (g gapAPI) UpdatesGetDifference(ctx context.Context, req *tg.UpdatesGetDifferenceRequest) (tg.UpdatesDifferenceClass, error) {
 	reply, err := g.Client.UpdatesGetDifference(ctx, req)
 	if gap, ok := reply.(*tg.UpdatesDifferenceTooLong); ok && err == nil {
-		err = g.mark(ctx, slices.Sorted(maps.Keys(g.backend.sources)), fmt.Sprintf("account:%d:%d", req.Pts, gap.Pts), "telegram_gap")
+		err = g.mark(ctx, g.backend.sourceIDs(), fmt.Sprintf("account:%d:%d", req.Pts, gap.Pts), "telegram_gap")
 	}
 	return reply, err
 }
@@ -289,7 +415,7 @@ func (g gapAPI) UpdatesGetChannelDifference(ctx context.Context, req *tg.Updates
 		return reply, err
 	}
 	chat := int64(store.ChannelBase) - peer.ChannelID
-	if _, tracked := g.backend.sources[chat]; !tracked {
+	if !g.backend.hasSource(chat) {
 		return reply, err
 	}
 	switch {

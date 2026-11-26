@@ -23,9 +23,14 @@ paths:
   /v1/chats:
     get:
       operationId: listChats
+      parameters:
+        - in: query
+          name: all
+          schema: {type: boolean}
+          description: Include all accessible group and channel dialogs from Telegram.
       responses:
         '200':
-          description: Configured sources allowed for this key.
+          description: Configured or accessible chats allowed for this key.
           content:
             application/json:
               schema:
@@ -35,6 +40,35 @@ paths:
                   chats:
                     type: array
                     items: {$ref: '#/components/schemas/Chat'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/subscriptions/{chatId}:
+    parameters:
+      - {$ref: '#/components/parameters/ChatId'}
+    put:
+      operationId: subscribeChat
+      responses:
+        '200':
+          description: Chat subscribed for this client and tracked by the collector.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Chat'}
+        '403': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: unsubscribeChat
+      responses:
+        '200':
+          description: Chat unsubscribed for this client.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [chat_id, subscribed]
+                properties:
+                  chat_id: {$ref: '#/components/schemas/DialogId'}
+                  subscribed: {type: boolean}
+        '403': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
   /v1/chats/{chatId}/messages:
     parameters:
@@ -262,6 +296,7 @@ components:
         chat_id: {$ref: '#/components/schemas/DialogId'}
         account_id: {$ref: '#/components/schemas/DialogId'}
         title: {type: string}
+        subscribed: {type: boolean}
     Entity:
       type: object
       required: [type, offset, length]

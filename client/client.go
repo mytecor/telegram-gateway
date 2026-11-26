@@ -93,6 +93,20 @@ func (c *Client) Chats(ctx context.Context) ([]Chat, error) {
 	return out.Chats, err
 }
 
+func (c *Client) Subscribe(ctx context.Context, chat string) (Chat, error) {
+	var out Chat
+	err := c.json(ctx, http.MethodPut, "/v1/subscriptions/"+url.PathEscape(chat), nil, &out)
+	return out, err
+}
+
+func (c *Client) Unsubscribe(ctx context.Context, chat string) error {
+	var out struct {
+		ChatID     string `json:"chat_id"`
+		Subscribed bool   `json:"subscribed"`
+	}
+	return c.json(ctx, http.MethodDelete, "/v1/subscriptions/"+url.PathEscape(chat), nil, &out)
+}
+
 func (c *Client) Events(ctx context.Context, query EventQuery) (EventPage, error) {
 	var page EventPage
 	err := c.json(ctx, http.MethodPost, "/v1/events/query", query, &page)

@@ -3,9 +3,10 @@ package client
 import "time"
 
 type Chat struct {
-	ID        string `json:"chat_id"`
-	AccountID string `json:"account_id"`
-	Title     string `json:"title,omitempty"`
+	ID         string `json:"chat_id"`
+	AccountID  string `json:"account_id"`
+	Title      string `json:"title,omitempty"`
+	Subscribed bool   `json:"subscribed,omitempty"`
 }
 
 type Entity struct {

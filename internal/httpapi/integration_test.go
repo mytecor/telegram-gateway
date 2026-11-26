@@ -34,10 +34,28 @@ func message(chat int64, id int, text string) client.Message {
 	}
 }
 
-type fixture struct{ media *fakeFile }
+type fixture struct {
+	media        *fakeFile
+	unsubscribed map[int64]bool
+}
 
-func (f fixture) Chats() []client.Chat {
-	return []client.Chat{{ID: strconv.FormatInt(group, 10)}, {ID: strconv.FormatInt(channel, 10)}, {ID: strconv.FormatInt(foreign, 10)}}
+func (f fixture) Chats(_ context.Context, _ bool) ([]client.Chat, error) {
+	return []client.Chat{
+		{ID: strconv.FormatInt(group, 10), AccountID: "1"},
+		{ID: strconv.FormatInt(channel, 10), AccountID: "1"},
+		{ID: strconv.FormatInt(foreign, 10), AccountID: "1"},
+	}, nil
+}
+func (f fixture) Subscribe(_ context.Context, chat int64) (client.Chat, error) {
+	if chat != group && chat != channel && chat != foreign {
+		return client.Chat{}, httpapi.ErrUnavailable
+	}
+	return client.Chat{ID: strconv.FormatInt(chat, 10), AccountID: "1", Subscribed: true}, nil
+}
+func (f fixture) Unsubscribe(chat int64) {
+	if f.unsubscribed != nil {
+		f.unsubscribed[chat] = true
+	}
 }
 func (f fixture) History(_ context.Context, chat int64, topic, before, _ int) ([]client.Message, int, error) {
 	if topic != 0 && topic != 42 {
@@ -408,5 +426,101 @@ func TestSourceBindingsAndCommitOrder(t *testing.T) {
 	must(t, err)
 	if len(page) != 2 || page[0].MessageID != "10" || page[1].MessageID != "11" {
 		t.Fatalf("unexpected commit order: %+v", page)
+	}
+}
+
+func TestDynamicSubscriptionsAndWildcardACL(t *testing.T) {
+	ctx, db := testdb.Open(t)
+	unsub := make(map[int64]bool)
+	access := []httpapi.Access{
+		{Name: "wildcard", Token: "fixture-wild", AllowAll: true, DenyChats: []int64{foreign}},
+		{Name: "static", Token: "fixture-static", Chats: []int64{channel}},
+	}
+	server := httptest.NewServer(httpapi.New(db, fixture{unsubscribed: unsub}, access))
+	t.Cleanup(server.Close)
+
+	wild, err := client.New(server.URL, "fixture-wild", nil)
+	must(t, err)
+	stat, err := client.New(server.URL, "fixture-static", nil)
+	must(t, err)
+
+	// Wildcard client sees group and channel (not denied foreign), both initially unsubscribed.
+	chats, err := wild.Chats(ctx)
+	must(t, err)
+	if len(chats) != 2 || chats[0].Subscribed || chats[1].Subscribed {
+		t.Fatalf("unexpected wildcard chats: %+v", chats)
+	}
+
+	// Denied chat is forbidden for subscribe.
+	_, err = wild.Subscribe(ctx, strconv.FormatInt(foreign, 10))
+	expectError(t, err, 403, "chat_forbidden")
+
+	// Static client cannot subscribe to unauthorized chat.
+	_, err = stat.Subscribe(ctx, strconv.FormatInt(group, 10))
+	expectError(t, err, 403, "chat_forbidden")
+
+	// Wildcard client subscribes to group and channel.
+	sub, err := wild.Subscribe(ctx, strconv.FormatInt(group, 10))
+	must(t, err)
+	if !sub.Subscribed || sub.ID != strconv.FormatInt(group, 10) {
+		t.Fatalf("unexpected subscribe response: %+v", sub)
+	}
+	_, err = wild.Subscribe(ctx, strconv.FormatInt(channel, 10))
+	must(t, err)
+
+	// Chats now report subscribed=true.
+	chats, err = wild.Chats(ctx)
+	must(t, err)
+	if len(chats) != 2 || !chats[0].Subscribed || !chats[1].Subscribed {
+		t.Fatalf("expected subscribed chats: %+v", chats)
+	}
+
+	// Events with empty filter receive events from dynamically subscribed chats.
+	start, err := wild.Events(ctx, client.EventQuery{From: "latest"})
+	must(t, err)
+	must(t, db.Apply(ctx, func(w *store.Writer) error {
+		if err := w.Publish(1, group, 20, 0, client.Created, message(group, 20, "dynamic group")); err != nil {
+			return err
+		}
+		return w.Publish(1, foreign, 21, 0, client.Created, message(foreign, 21, "denied"))
+	}))
+	page, err := wild.Events(ctx, client.EventQuery{Cursor: start.NextCursor})
+	must(t, err)
+	if len(page.Events) != 1 || page.Events[0].ChatID != strconv.FormatInt(group, 10) {
+		t.Fatalf("unexpected dynamic events: %+v", page)
+	}
+
+	// Unsubscribing from channel keeps it active in backend because static client still uses it.
+	must(t, wild.Unsubscribe(ctx, strconv.FormatInt(channel, 10)))
+	if unsub[channel] {
+		t.Fatal("channel should remain active while static client uses it")
+	}
+
+	// Unsubscribing from group deactivates it in backend because no other client uses it.
+	must(t, wild.Unsubscribe(ctx, strconv.FormatInt(group, 10)))
+	if !unsub[group] {
+		t.Fatal("group should be deactivated after last client unsubscribes")
+	}
+
+	// Re-subscribing to group emits source_reenabled resync_required event.
+	_, err = wild.Subscribe(ctx, strconv.FormatInt(group, 10))
+	must(t, err)
+	resyncPage, _, _, err := db.Page(ctx, 0, 100, store.PageFilter{Chats: []int64{group}})
+	must(t, err)
+	foundResync := false
+	for _, ev := range resyncPage {
+		if ev.Type == client.Resync && ev.Reason == "source_reenabled" {
+			foundResync = true
+		}
+	}
+	if !foundResync {
+		t.Fatalf("expected source_reenabled resync event, got: %+v", resyncPage)
+	}
+
+	// Subscriptions persist across restart via AllSubscribedChats.
+	allSub, err := db.AllSubscribedChats(ctx)
+	must(t, err)
+	if !reflect.DeepEqual(allSub, []int64{group}) {
+		t.Fatalf("unexpected persisted subscriptions: %v", allSub)
 	}
 }

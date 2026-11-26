@@ -31,7 +31,9 @@ type Attachment interface {
 }
 
 type Telegram interface {
-	Chats() []client.Chat
+	Chats(ctx context.Context, includeDialogs bool) ([]client.Chat, error)
+	Subscribe(ctx context.Context, chatID int64) (client.Chat, error)
+	Unsubscribe(chatID int64)
 	History(ctx context.Context, chatID int64, topic, before, limit int) ([]client.Message, int, error)
 	Search(ctx context.Context, chatID int64, q string, topic, before, limit int) ([]client.Message, int, error)
 	Lookup(context.Context, int64, []int) ([]client.LookupResult, error)
@@ -39,15 +41,29 @@ type Telegram interface {
 }
 
 type Access struct {
-	Name  string
-	Token string
-	Chats []int64
+	Name      string
+	Token     string
+	Chats     []int64
+	AllowAll  bool
+	DenyChats []int64
 }
 
 type credential struct {
-	token [32]byte
-	name  string
-	chats []int64
+	token     [32]byte
+	name      string
+	chats     []int64
+	allowAll  bool
+	denyChats []int64
+}
+
+func (c credential) allows(id int64) bool {
+	if slices.Contains(c.denyChats, id) {
+		return false
+	}
+	if c.allowAll {
+		return true
+	}
+	return slices.Contains(c.chats, id)
 }
 
 type server struct {
@@ -61,7 +77,15 @@ func New(db *store.Store, telegram Telegram, clients []Access) http.Handler {
 	for _, c := range clients {
 		chats := slices.Clone(c.Chats)
 		slices.Sort(chats)
-		s.clients = append(s.clients, credential{sha256.Sum256([]byte(c.Token)), c.Name, slices.Compact(chats)})
+		deny := slices.Clone(c.DenyChats)
+		slices.Sort(deny)
+		s.clients = append(s.clients, credential{
+			token:     sha256.Sum256([]byte(c.Token)),
+			name:      c.Name,
+			chats:     slices.Compact(chats),
+			allowAll:  c.AllowAll,
+			denyChats: slices.Compact(deny),
+		})
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -74,6 +98,8 @@ func New(db *store.Store, telegram Telegram, clients []Access) http.Handler {
 		response(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /v1/chats", s.authorize(s.chats))
+	mux.HandleFunc("PUT /v1/subscriptions/{chatId}", s.authorize(s.subscribe))
+	mux.HandleFunc("DELETE /v1/subscriptions/{chatId}", s.authorize(s.unsubscribe))
 	mux.HandleFunc("GET /v1/chats/{chatId}/messages", s.authorize(s.history))
 	mux.HandleFunc("GET /v1/chats/{chatId}/search", s.authorize(s.search))
 	mux.HandleFunc("POST /v1/chats/{chatId}/messages/lookup", s.authorize(s.lookup))
@@ -111,7 +137,7 @@ func (s *server) authorize(handle func(http.ResponseWriter, request)) http.Handl
 				fail(w, 400, "invalid_chat_id")
 				return
 			}
-			if !slices.Contains(access.chats, id) {
+			if !access.allows(id) {
 				fail(w, 403, "chat_forbidden")
 				return
 			}
@@ -206,17 +232,87 @@ func backendError(w http.ResponseWriter, err error) {
 	}
 }
 
-func (s *server) chats(w http.ResponseWriter, r request) {
-	result := []client.Chat{}
-	for _, chat := range s.telegram.Chats() {
-		id, _ := ChatID(chat.ID)
-		if slices.Contains(r.access.chats, id) {
-			result = append(result, chat)
+func (s *server) clientSubscribedChats(ctx context.Context, access credential) ([]int64, error) {
+	chats := slices.Clone(access.chats)
+	if s.store != nil {
+		dynamic, err := s.store.ClientSubscriptions(ctx, access.name)
+		if err != nil {
+			return nil, err
 		}
+		chats = append(chats, dynamic...)
+	}
+	chats = slices.DeleteFunc(chats, func(id int64) bool { return !access.allows(id) })
+	slices.Sort(chats)
+	return slices.Compact(chats), nil
+}
+
+func (s *server) isStaticChat(id int64) bool {
+	for _, c := range s.clients {
+		if slices.Contains(c.chats, id) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *server) chats(w http.ResponseWriter, r request) {
+	includeDialogs := r.access.allowAll || r.URL.Query().Get("all") == "true"
+	raw, err := s.telegram.Chats(r.Context(), includeDialogs)
+	if err != nil {
+		backendError(w, err)
+		return
+	}
+	subscribed, err := s.clientSubscribedChats(r.Context(), r.access)
+	if err != nil {
+		backendError(w, err)
+		return
+	}
+	result := []client.Chat{}
+	for _, chat := range raw {
+		id, err := ChatID(chat.ID)
+		if err != nil || !r.access.allows(id) {
+			continue
+		}
+		chat.Subscribed = slices.Contains(subscribed, id)
+		result = append(result, chat)
 	}
 	response(w, 200, struct {
 		Chats []client.Chat `json:"chats"`
 	}{result})
+}
+
+func (s *server) subscribe(w http.ResponseWriter, r request) {
+	chat, err := s.telegram.Subscribe(r.Context(), r.chatID)
+	if err != nil {
+		backendError(w, err)
+		return
+	}
+	if s.store != nil {
+		accountID, _ := strconv.ParseInt(chat.AccountID, 10, 64)
+		if err := s.store.SubscribeClient(r.Context(), r.access.name, accountID, r.chatID, strconv.FormatInt(time.Now().UnixNano(), 10)); err != nil {
+			backendError(w, err)
+			return
+		}
+	}
+	chat.Subscribed = true
+	response(w, 200, chat)
+}
+
+func (s *server) unsubscribe(w http.ResponseWriter, r request) {
+	if s.store != nil {
+		deactivated, err := s.store.UnsubscribeClient(r.Context(), r.access.name, r.chatID, s.isStaticChat(r.chatID))
+		if err != nil {
+			backendError(w, err)
+			return
+		}
+		if deactivated {
+			s.telegram.Unsubscribe(r.chatID)
+		}
+	}
+	response(w, 200, map[string]any{
+		"chat_id":    strconv.FormatInt(r.chatID, 10),
+		"subscribed": false,
+	})
 }
 
 func (s *server) history(w http.ResponseWriter, r request) {
@@ -245,7 +341,7 @@ func (s *server) search(w http.ResponseWriter, r request) {
 		fail(w, 400, "invalid_search")
 		return
 	}
-	scope := digest(r.access.name, r.access.chats, r.chatID, q, topic)
+	scope := digest(r.access.name, r.chatID, q, topic)
 	before, ok := s.position(w, r.URL.Query().Get("cursor"), "search", scope)
 	if !ok {
 		return

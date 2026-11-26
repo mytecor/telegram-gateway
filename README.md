@@ -6,7 +6,7 @@ Telegram Gateway reads basic groups, supergroups, and channels through one Teleg
 
 ## Run locally
 
-You need Go 1.27.1, PostgreSQL, and a Telegram application's API ID and hash. Copy `config.example.json` to `config.json` and list the chats each client can access as Telegram dialog ID strings. The Telegram account must have access to those chats. The gateway collects updates from the combined list. You can add a separate client with its own key for manual requests.
+You need Go 1.27.1, PostgreSQL, and a Telegram application's API ID and hash. Copy `config.example.json` to `config.json` and list the chats each client can access as Telegram dialog ID strings, or `"*"` to allow a client to discover and dynamically subscribe to any group or channel the Telegram account belongs to (with optional `deny_chat_ids` exclusions; private user chats are never exposed). The Telegram account must have access to those chats. Clients can subscribe or unsubscribe at runtime via `PUT /v1/subscriptions/{chatId}` and `DELETE /v1/subscriptions/{chatId}`; subscriptions are persisted in PostgreSQL across restarts. You can add a separate client with its own key for manual requests.
 
 ```sh
 docker compose up -d --wait db

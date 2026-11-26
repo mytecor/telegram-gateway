@@ -74,8 +74,15 @@ func (s *server) events(w http.ResponseWriter, r request) {
 		fail(w, 400, "invalid_pagination")
 		return
 	}
-	filter := store.PageFilter{Chats: r.access.chats}
-	if query.Filter.ChatIDs != nil {
+	var filter store.PageFilter
+	if query.Filter.ChatIDs == nil {
+		chats, err := s.clientSubscribedChats(r.Context(), r.access)
+		if err != nil {
+			backendError(w, err)
+			return
+		}
+		filter.Chats = chats
+	} else {
 		filter.Chats = make([]int64, 0, len(query.Filter.ChatIDs))
 		for _, value := range query.Filter.ChatIDs {
 			id, err := ChatID(value)
@@ -83,7 +90,7 @@ func (s *server) events(w http.ResponseWriter, r request) {
 				fail(w, 400, "invalid_chat_id")
 				return
 			}
-			if !slices.Contains(r.access.chats, id) {
+			if !r.access.allows(id) {
 				fail(w, 403, "chat_forbidden")
 				return
 			}
@@ -119,7 +126,7 @@ func (s *server) events(w http.ResponseWriter, r request) {
 		slices.Sort(filter.Types)
 		filter.Types = slices.Compact(filter.Types)
 	}
-	scope := digest(r.access.name, r.access.chats, filter)
+	scope := digest(r.access.name, filter)
 	after, ok := s.position(w, query.Cursor, "events", scope)
 	if !ok {
 		return

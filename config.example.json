@@ -2,7 +2,7 @@
   "clients": {
     "apartments": {
       "token_env": "TELEGRAM_APARTMENTS_KEY",
-      "chat_ids": ["-1001234567890"]
+      "chat_ids": ["*"]
     },
     "semantic-search": {
       "token_env": "TELEGRAM_SEARCH_KEY",

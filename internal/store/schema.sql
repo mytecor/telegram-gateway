@@ -11,6 +11,13 @@ CREATE TABLE IF NOT EXISTS sources (
     active boolean NOT NULL DEFAULT true
 );
 
+CREATE TABLE IF NOT EXISTS client_subscriptions (
+    client_name text NOT NULL,
+    chat_id bigint NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (client_name, chat_id)
+);
+
 CREATE TABLE IF NOT EXISTS events (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     account_id bigint NOT NULL,

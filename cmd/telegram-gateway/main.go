@@ -23,8 +23,9 @@ import (
 )
 
 type accessConfig struct {
-	TokenEnv string   `json:"token_env"`
-	ChatIDs  []string `json:"chat_ids"`
+	TokenEnv    string   `json:"token_env"`
+	ChatIDs     []string `json:"chat_ids"`
+	DenyChatIDs []string `json:"deny_chat_ids,omitempty"`
 }
 
 type config struct {
@@ -60,11 +61,22 @@ func loadAccess(path string) ([]httpapi.Access, []int64, error) {
 		tokens[token] = true
 		item := httpapi.Access{Name: name, Token: token}
 		for _, chat := range input.ChatIDs {
+			if chat == "*" {
+				item.AllowAll = true
+				continue
+			}
 			id, err := httpapi.ChatID(chat)
 			if err != nil {
 				return nil, nil, fmt.Errorf("invalid dialog ID %q for %q", chat, name)
 			}
 			item.Chats = append(item.Chats, id)
+		}
+		for _, chat := range input.DenyChatIDs {
+			id, err := httpapi.ChatID(chat)
+			if err != nil {
+				return nil, nil, fmt.Errorf("invalid deny dialog ID %q for %q", chat, name)
+			}
+			item.DenyChats = append(item.DenyChats, id)
 		}
 		access = append(access, item)
 		allChats = append(allChats, item.Chats...)
@@ -154,6 +166,15 @@ func run(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
+		subCtx, subCancel := context.WithTimeout(ctx, 15*time.Second)
+		subscribed, err := db.AllSubscribedChats(subCtx)
+		subCancel()
+		if err != nil {
+			return err
+		}
+		chats = append(chats, subscribed...)
+		slices.Sort(chats)
+		chats = slices.Compact(chats)
 		return mtproto.Serve(ctx, cfg, db, chats, func(ctx context.Context, backend *mtproto.Backend) error {
 			return serveHTTP(ctx, envOr("TELEGRAM_LISTEN", "127.0.0.1:8080"), httpapi.New(db, backend, clients))
 		})
