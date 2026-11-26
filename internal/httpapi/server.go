@@ -304,14 +304,12 @@ func (s *server) media(w http.ResponseWriter, r request) {
 		return
 	}
 	meta := file.Metadata()
-	maxSize := int64(20 << 20)
-	if meta.Kind == "video" {
-		maxSize = 100 << 20
-		w.Header().Set("Accept-Ranges", "bytes")
-	}
-	if meta.Size <= 0 || meta.Size > maxSize {
-		fail(w, 413, "media_size_limit")
+	if meta.Size <= 0 {
+		fail(w, 404, "media_not_found")
 		return
+	}
+	if meta.Kind == "video" {
+		w.Header().Set("Accept-Ranges", "bytes")
 	}
 	start, length, part := int64(0), meta.Size, false
 	if value := r.Header.Get("Range"); value != "" && meta.Kind == "video" {
@@ -321,6 +319,14 @@ func (s *server) media(w http.ResponseWriter, r request) {
 			fail(w, 416, "range_not_satisfiable")
 			return
 		}
+	}
+	maxChunk := int64(20 << 20)
+	if meta.Kind == "video" {
+		maxChunk = 100 << 20
+	}
+	if r.Method != http.MethodHead && length > maxChunk {
+		fail(w, 413, "media_size_limit")
+		return
 	}
 	var reader io.Reader
 	if r.Method != http.MethodHead {

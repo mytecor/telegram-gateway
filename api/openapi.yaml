@@ -171,7 +171,11 @@ paths:
             application/octet-stream:
               schema: {type: string, format: binary}
         '404': {$ref: '#/components/responses/Error'}
-        '413': {$ref: '#/components/responses/Error'}
+        '413':
+          description: Single response exceeds the per-request limit (20 MiB for photos, 100 MiB for videos); use bounded byte Range requests for larger videos.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
         '416': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
   /v1/events/query:

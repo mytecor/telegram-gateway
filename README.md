@@ -51,7 +51,7 @@ curl -fsS -H "Authorization: Bearer ${TELEGRAM_SEARCH_KEY}" \
 
 The gateway retains the full journal. A request without a cursor starts at the beginning. `resync_required` events bypass event type and account filters while respecting the selected and permitted chats. You can replay recorded events with the same cursor. If Telegram no longer returns the missing updates, reconciliation recovers the current state available from Telegram. Intermediate message versions may no longer be available.
 
-The media proxy streams photos up to 20 MiB and videos up to 100 MiB by the media ID in the message. A video request with a single byte range returns `206 Partial Content`. Consumers should save files they need to keep after a message is deleted.
+The media proxy streams photos up to 20 MiB and videos of any size by the media ID in the message. Each single HTTP response is bounded to 100 MiB for videos; clients should fetch larger videos with single byte `Range` requests (`206 Partial Content`) and enforce their own storage size limits. Consumers should save files they need to keep after a message is deleted.
 
 ## Tests and build checks
 

@@ -249,6 +249,13 @@ type fakeFile struct {
 func (f *fakeFile) Metadata() client.Media { return f.meta }
 func (f *fakeFile) Open(_ context.Context, start, length int64) (io.Reader, error) {
 	f.opened <- [2]int64{start, length}
+	if f.bytes == nil {
+		out := make([]byte, length)
+		for i := range out {
+			out[i] = byte((start + int64(i)) % 251)
+		}
+		return bytes.NewReader(out), nil
+	}
 	return bytes.NewReader(f.bytes[start : start+length]), nil
 }
 
@@ -289,6 +296,50 @@ func TestMediaHTTP(t *testing.T) {
 	expectError(t, err, 403, "chat_forbidden")
 	if len(file.opened) != 0 {
 		t.Fatal("denied request opened media")
+	}
+}
+
+func TestLargeVideoRangeStreaming(t *testing.T) {
+	const total = int64(250 << 20)
+	file := &fakeFile{meta: client.Media{Kind: "video", Size: total, MIMEType: "video/mp4"}, opened: make(chan [2]int64, 4)}
+	server := httptest.NewServer(httpapi.New(nil, fixture{media: file}, []httpapi.Access{{Name: "reader", Token: "ok", Chats: []int64{channel}}}))
+	t.Cleanup(server.Close)
+	c, err := client.New(server.URL, "ok", nil)
+	must(t, err)
+	ctx := context.Background()
+	chat := strconv.FormatInt(channel, 10)
+
+	// Unranged GET or oversized single-chunk Range (> 100 MiB) is rejected with 413.
+	_, err = c.Media(ctx, chat, "7", "video-5", "")
+	expectError(t, err, 413, "media_size_limit")
+	_, err = c.Media(ctx, chat, "7", "video-5", fmt.Sprintf("bytes=0-%d", (100<<20)))
+	expectError(t, err, 413, "media_size_limit")
+
+	// HEAD reports total size without opening the file.
+	headReq, err := http.NewRequestWithContext(ctx, http.MethodHead, server.URL+"/v1/chats/"+chat+"/messages/7/media/video-5", nil)
+	must(t, err)
+	headReq.Header.Set("Authorization", "Bearer ok")
+	headResp, err := server.Client().Do(headReq)
+	must(t, err)
+	headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK || headResp.Header.Get("Content-Length") != strconv.FormatInt(total, 10) || headResp.Header.Get("Accept-Ranges") != "bytes" {
+		t.Fatalf("unexpected HEAD response: status=%d headers=%v", headResp.StatusCode, headResp.Header)
+	}
+
+	// Ranged GET past the 100 MiB offset succeeds with 206 Partial Content.
+	const offset = int64(200 << 20)
+	const spanLen = int64(16)
+	resp, err := c.Media(ctx, chat, "7", "video-5", fmt.Sprintf("bytes=%d-%d", offset, offset+spanLen-1))
+	must(t, err)
+	payload, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	must(t, err)
+	wantRange := fmt.Sprintf("bytes %d-%d/%d", offset, offset+spanLen-1, total)
+	if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Range") != wantRange || int64(len(payload)) != spanLen {
+		t.Fatalf("unexpected 206 response: status=%d range=%q len=%d", resp.StatusCode, resp.Header.Get("Content-Range"), len(payload))
+	}
+	if opened := <-file.opened; opened != [2]int64{offset, spanLen} {
+		t.Fatalf("unexpected opened span: %v", opened)
 	}
 }
 
