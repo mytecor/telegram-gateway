@@ -1,0 +1,330 @@
+openapi: 3.1.0
+info:
+  title: Telegram Gateway
+  version: 1.0.0
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get:
+      operationId: health
+      security: []
+      responses:
+        '200':
+          description: The service database is reachable.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {const: ok}
+        '503': {$ref: '#/components/responses/Error'}
+  /v1/chats:
+    get:
+      operationId: listChats
+      responses:
+        '200':
+          description: Configured sources allowed for this key.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [chats]
+                properties:
+                  chats:
+                    type: array
+                    items: {$ref: '#/components/schemas/Chat'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{chatId}/messages:
+    parameters:
+      - {$ref: '#/components/parameters/ChatId'}
+    get:
+      operationId: history
+      parameters:
+        - {$ref: '#/components/parameters/Topic'}
+        - {$ref: '#/components/parameters/Limit'}
+        - in: query
+          name: before_id
+          schema: {$ref: '#/components/schemas/MessageId'}
+          description: Exclusive Telegram message ID.
+      responses:
+        '200':
+          description: A history page. An empty page can still have a continuation.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [messages]
+                properties:
+                  messages: {$ref: '#/components/schemas/Messages'}
+                  next_before_id: {$ref: '#/components/schemas/MessageId'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{chatId}/search:
+    parameters:
+      - {$ref: '#/components/parameters/ChatId'}
+    get:
+      operationId: search
+      parameters:
+        - {$ref: '#/components/parameters/Topic'}
+        - {$ref: '#/components/parameters/Limit'}
+        - in: query
+          name: q
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 1024}
+        - in: query
+          name: cursor
+          schema: {type: string}
+          description: Opaque continuation bound to chat, text, topic and access scope.
+      responses:
+        '200':
+          description: Telegram search results. An empty page can still have a continuation.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [messages]
+                properties:
+                  messages: {$ref: '#/components/schemas/Messages'}
+                  next_cursor: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{chatId}/messages/lookup:
+    parameters:
+      - {$ref: '#/components/parameters/ChatId'}
+    post:
+      operationId: lookupMessages
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [message_ids]
+              properties:
+                message_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items: {$ref: '#/components/schemas/MessageId'}
+      responses:
+        '200':
+          description: One result for each requested ID, in request order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results]
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      required: [message_id, status]
+                      properties:
+                        message_id: {$ref: '#/components/schemas/MessageId'}
+                        status: {enum: [found, missing]}
+                        message: {$ref: '#/components/schemas/Message'}
+        '503':
+          description: Chat is inaccessible. The result confirms no deletions.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{chatId}/messages/{messageId}/media/{mediaId}:
+    parameters:
+      - {$ref: '#/components/parameters/ChatId'}
+      - in: path
+        name: messageId
+        required: true
+        schema: {$ref: '#/components/schemas/MessageId'}
+      - in: path
+        name: mediaId
+        required: true
+        schema: {type: string}
+    get:
+      operationId: getMedia
+      parameters:
+        - in: header
+          name: Range
+          schema: {type: string}
+          description: A single byte range for videos, including suffix and open-ended ranges.
+      responses:
+        '200':
+          description: The complete attachment.
+          content:
+            image/jpeg:
+              schema: {type: string, format: binary}
+            video/*:
+              schema: {type: string, format: binary}
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '206':
+          description: Partial video content.
+          headers:
+            Content-Range:
+              schema: {type: string}
+            Accept-Ranges:
+              schema: {const: bytes}
+          content:
+            video/*:
+              schema: {type: string, format: binary}
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '404': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '416': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/events/query:
+    post:
+      operationId: queryEvents
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                filter: {$ref: '#/components/schemas/EventFilter'}
+                cursor: {type: string}
+                from:
+                  const: latest
+                  description: Get a fresh cursor at the current end. Mutually exclusive with cursor.
+                limit: {$ref: '#/components/schemas/Limit'}
+      responses:
+        '200':
+          description: Committed journal entries in order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events, next_cursor, has_more]
+                properties:
+                  events:
+                    type: array
+                    items: {$ref: '#/components/schemas/Event'}
+                  next_cursor: {type: string}
+                  has_more: {type: boolean}
+        '410':
+          description: The cursor belongs to a previous journal. A new history import is required.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+components:
+  securitySchemes:
+    bearer: {type: http, scheme: bearer}
+  parameters:
+    ChatId:
+      in: path
+      name: chatId
+      required: true
+      schema: {$ref: '#/components/schemas/DialogId'}
+    Topic:
+      in: query
+      name: topic_id
+      schema: {$ref: '#/components/schemas/MessageId'}
+    Limit:
+      in: query
+      name: limit
+      schema: {$ref: '#/components/schemas/Limit'}
+  responses:
+    Error:
+      description: Request or upstream error.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+  schemas:
+    Error:
+      type: object
+      required: [code]
+      properties:
+        code: {type: string}
+    DialogId:
+      type: string
+      pattern: '^-?[1-9][0-9]*$'
+    MessageId:
+      type: string
+      pattern: '^[1-9][0-9]*$'
+    Limit:
+      type: integer
+      minimum: 1
+      maximum: 100
+      default: 50
+    Chat:
+      type: object
+      required: [chat_id, account_id]
+      properties:
+        chat_id: {$ref: '#/components/schemas/DialogId'}
+        account_id: {$ref: '#/components/schemas/DialogId'}
+        title: {type: string}
+    Entity:
+      type: object
+      required: [type, offset, length]
+      properties:
+        type: {type: string}
+        offset: {type: integer, minimum: 0, description: UTF-16 code units.}
+        length: {type: integer, minimum: 0, description: UTF-16 code units.}
+        url: {type: string}
+        language: {type: string}
+        user_id: {$ref: '#/components/schemas/DialogId'}
+        document_id: {type: string}
+    Media:
+      type: object
+      required: [media_id, kind, size, mime_type]
+      properties:
+        media_id: {type: string}
+        kind: {enum: [photo, video]}
+        size: {type: integer, format: int64}
+        mime_type: {type: string}
+        width: {type: integer}
+        height: {type: integer}
+        duration: {type: number}
+    Message:
+      type: object
+      required: [chat_id, message_id, text, published_at]
+      properties:
+        chat_id: {$ref: '#/components/schemas/DialogId'}
+        message_id: {$ref: '#/components/schemas/MessageId'}
+        text: {type: string}
+        published_at: {type: string, format: date-time}
+        edited_at: {type: string, format: date-time}
+        author_id: {$ref: '#/components/schemas/DialogId'}
+        author_name: {type: string}
+        topic_id: {$ref: '#/components/schemas/MessageId'}
+        album_id: {type: string}
+        reply_to_message_id: {$ref: '#/components/schemas/MessageId'}
+        reply_to_chat_id: {$ref: '#/components/schemas/DialogId'}
+        entities:
+          type: array
+          items: {$ref: '#/components/schemas/Entity'}
+        media:
+          type: array
+          items: {$ref: '#/components/schemas/Media'}
+    Messages:
+      type: array
+      items: {$ref: '#/components/schemas/Message'}
+    EventFilter:
+      type: object
+      description: Values in one list are ORed, fields are ANDed. Omitted or null lists allow all values in scope.
+      properties:
+        chat_ids:
+          type: [array, 'null']
+          items: {$ref: '#/components/schemas/DialogId'}
+        account_ids:
+          type: [array, 'null']
+          items: {$ref: '#/components/schemas/DialogId'}
+        types:
+          type: [array, 'null']
+          items: {enum: [message.created, message.edited, message.deleted]}
+    Event:
+      type: object
+      required: [event_id, type, chat_id, account_id]
+      properties:
+        event_id: {$ref: '#/components/schemas/MessageId'}
+        type: {enum: [message.created, message.edited, message.deleted, resync_required]}
+        chat_id: {$ref: '#/components/schemas/DialogId'}
+        account_id: {$ref: '#/components/schemas/DialogId'}
+        message_id: {$ref: '#/components/schemas/MessageId'}
+        message: {$ref: '#/components/schemas/Message'}
+        reason: {type: string}

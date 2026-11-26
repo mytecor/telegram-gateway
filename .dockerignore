@@ -1,0 +1,25 @@
+.git
+bin/*
+!bin/telegram-gateway-linux-*
+telegram-gateway
+
+# Keep local configuration, credentials, and sessions out of the build context.
+**/.env
+**/.env.*
+**/*.env
+config.json
+config.json.*
+config.local.*
+**/client.json
+**/credentials.json
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/data
+**/session.json
+**/session.lock
+**/.session-*
+**/*.session
+**/*.session-*
+**/*.session.json
