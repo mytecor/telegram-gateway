@@ -165,3 +165,22 @@ func (c *Client) Media(ctx context.Context, chat, message, media, byteRange stri
 	path := chatPath(chat) + "/messages/" + url.PathEscape(message) + "/media/" + url.PathEscape(media)
 	return c.request(ctx, http.MethodGet, path, nil, byteRange)
 }
+
+func (c *Client) ChatInfo(ctx context.Context, chat string) (ChatInfo, error) {
+	var out ChatInfo
+	err := c.json(ctx, http.MethodGet, chatPath(chat)+"/info", nil, &out)
+	return out, err
+}
+
+func (c *Client) AuthorProfile(ctx context.Context, chat, message string) (AuthorProfile, error) {
+	var out AuthorProfile
+	err := c.json(ctx, http.MethodGet, chatPath(chat)+"/messages/"+url.PathEscape(message)+"/author", nil, &out)
+	return out, err
+}
+
+// CheckInvite compares an invite hash with a known chat without joining it.
+func (c *Client) CheckInvite(ctx context.Context, chat, hash string) (bool, error) {
+	var out InviteCheck
+	err := c.json(ctx, http.MethodPost, chatPath(chat)+"/invites/check", map[string]string{"hash": hash}, &out)
+	return out.Matches, err
+}

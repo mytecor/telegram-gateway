@@ -203,9 +203,14 @@ func (b *Backend) page(ctx context.Context, chat int64, topic, before int, respo
 }
 
 func (b *Backend) byID(ctx context.Context, chat int64, ids []int) (map[int]*tg.Message, error) {
+	found, _, err := b.lookupMessages(ctx, chat, ids)
+	return found, err
+}
+
+func (b *Backend) lookupMessages(ctx context.Context, chat int64, ids []int) (map[int]*tg.Message, []tg.UserClass, error) {
 	s, err := b.peer(chat)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	input := make([]tg.InputMessageClass, 0, len(ids))
 	for _, id := range ids {
@@ -217,7 +222,7 @@ func (b *Backend) byID(ctx context.Context, chat int64, ids []int) (map[int]*tg.
 		// The account-wide ID lookup itself cannot establish group access.
 		full, err := b.api.MessagesGetFullChat(ctx, peer.ChatID)
 		if err != nil {
-			return nil, telegramError(err)
+			return nil, nil, telegramError(err)
 		}
 		member := false
 		for _, entity := range full.Chats {
@@ -226,25 +231,25 @@ func (b *Backend) byID(ctx context.Context, chat int64, ids []int) (map[int]*tg.
 			}
 		}
 		if !member {
-			return nil, httpapi.ErrUnavailable
+			return nil, nil, httpapi.ErrUnavailable
 		}
 		result, err = b.api.MessagesGetMessages(ctx, input)
 		if err != nil {
-			return nil, telegramError(err)
+			return nil, nil, telegramError(err)
 		}
 	case *tg.InputPeerChannel:
 		result, err = b.api.ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
 			Channel: &tg.InputChannel{ChannelID: peer.ChannelID, AccessHash: peer.AccessHash}, ID: input,
 		})
 		if err != nil {
-			return nil, telegramError(err)
+			return nil, nil, telegramError(err)
 		}
 	default:
-		return nil, httpapi.ErrUnavailable
+		return nil, nil, httpapi.ErrUnavailable
 	}
 	page, ok := result.AsModified()
 	if !ok {
-		return nil, fmt.Errorf("unexpected Telegram lookup result")
+		return nil, nil, fmt.Errorf("unexpected Telegram lookup result")
 	}
 	found := map[int]*tg.Message{}
 	observed := make([]int, 0, len(ids))
@@ -257,12 +262,12 @@ func (b *Backend) byID(ctx context.Context, chat int64, ids []int) (map[int]*tg.
 	}
 	deleted, err := b.db.Observe(ctx, b.account, chat, observed)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for id := range deleted {
 		delete(found, id)
 	}
-	return found, nil
+	return found, page.GetUsers(), nil
 }
 
 func (b *Backend) Lookup(ctx context.Context, chat int64, ids []int) ([]client.LookupResult, error) {

@@ -70,6 +70,77 @@ paths:
                   subscribed: {type: boolean}
         '403': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{chatId}/info:
+    parameters:
+      - {$ref: '#/components/parameters/ChatId'}
+    get:
+      operationId: getChatInfo
+      responses:
+        '200':
+          description: Current description and public username of an accessible chat.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [chat_id, about]
+                properties:
+                  chat_id: {$ref: '#/components/schemas/DialogId'}
+                  username: {type: string}
+                  about: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{chatId}/messages/{messageId}/author:
+    parameters:
+      - {$ref: '#/components/parameters/ChatId'}
+      - in: path
+        name: messageId
+        required: true
+        schema: {$ref: '#/components/schemas/MessageId'}
+    get:
+      operationId: getAuthorProfile
+      responses:
+        '200':
+          description: Visible user who sent the message in this chat.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [author_id, about]
+                properties:
+                  author_id: {$ref: '#/components/schemas/DialogId'}
+                  username: {type: string}
+                  about: {type: string}
+        '404':
+          description: Missing message or no visible user author.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{chatId}/invites/check:
+    parameters:
+      - {$ref: '#/components/parameters/ChatId'}
+    post:
+      operationId: checkInvite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [hash]
+              properties:
+                hash: {type: string, pattern: '^[A-Za-z0-9_-]{1,128}$'}
+      responses:
+        '200':
+          description: True only when Telegram confirms the invitation targets this joined chat.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [matches]
+                properties:
+                  matches: {type: boolean}
+        default: {$ref: '#/components/responses/Error'}
   /v1/chats/{chatId}/messages:
     parameters:
       - {$ref: '#/components/parameters/ChatId'}

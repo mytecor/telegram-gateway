@@ -309,3 +309,65 @@ func TestUnrecoverableGapIsDurableBeforeGotdSeesIt(t *testing.T) {
 		t.Fatalf("missing or duplicate gap signal: %+v", page)
 	}
 }
+
+func TestChatMetadataScope(t *testing.T) {
+	ctx, db := testdb.Open(t)
+	const chat int64 = store.ChannelBase - 12
+	authorCalls := 0
+	rpc := fixtureRPC(func(_ context.Context, in bin.Encoder, out bin.Decoder) error {
+		switch r := in.(type) {
+		case *tg.ChannelsGetFullChannelRequest:
+			*out.(*tg.MessagesChatFull) = tg.MessagesChatFull{FullChat: &tg.ChannelFull{ID: 12, About: "description"}, Chats: []tg.ChatClass{&tg.Channel{ID: 13, Username: "other"}, &tg.Channel{ID: 12, Username: "target"}}}
+		case *tg.ChannelsGetMessagesRequest:
+			out.(*tg.MessagesMessagesBox).Messages = &tg.MessagesMessages{Messages: []tg.MessageClass{
+				&tg.Message{ID: 7, PeerID: &tg.PeerChannel{ChannelID: 12}, FromID: &tg.PeerUser{UserID: 54}},
+				&tg.Message{ID: 8, PeerID: &tg.PeerChannel{ChannelID: 13}, FromID: &tg.PeerUser{UserID: 55}},
+				&tg.Message{ID: 9, PeerID: &tg.PeerChannel{ChannelID: 12}, Post: true},
+				&tg.Message{ID: 10, PeerID: &tg.PeerChannel{ChannelID: 12}, FromID: &tg.PeerUser{UserID: 54}},
+			}}
+		case *tg.UsersGetFullUserRequest:
+			authorCalls++
+			ref := r.ID.(*tg.InputUserFromMessage)
+			if ref.MsgID != 7 || ref.UserID != 54 || ref.Peer.(*tg.InputPeerChannel).ChannelID != 12 {
+				t.Fatal("wrong author scope")
+			}
+			*out.(*tg.UsersUserFull) = tg.UsersUserFull{FullUser: tg.UserFull{ID: 54, About: "bio"}, Users: []tg.UserClass{&tg.User{ID: 55}, &tg.User{ID: 54, Username: "writer"}}}
+		case *tg.MessagesCheckChatInviteRequest:
+			id := int64(12)
+			if r.Hash != "correct" {
+				id = 13
+			}
+			out.(*tg.ChatInviteBox).ChatInvite = &tg.ChatInviteAlready{Chat: &tg.Channel{ID: id}}
+		default:
+			return fmt.Errorf("unexpected RPC %T", r)
+		}
+		return nil
+	})
+	b := &Backend{api: tg.NewClient(rpc), db: db, account: 1, sources: map[int64]source{chat: {peer: &tg.InputPeerChannel{ChannelID: 12}}}}
+	checked(t, db.Apply(ctx, func(w *store.Writer) error { return w.Delete(1, chat, []int{10}) }))
+	info, err := b.ChatInfo(ctx, chat)
+	checked(t, err)
+	if info.Username != "target" || info.About != "description" {
+		t.Fatal(info)
+	}
+	profile, err := b.AuthorProfile(ctx, chat, 7)
+	checked(t, err)
+	if profile.Username != "writer" || profile.About != "bio" {
+		t.Fatal(profile)
+	}
+	for _, id := range []int{8, 9, 10} {
+		if _, err := b.AuthorProfile(ctx, chat, id); !errors.Is(err, httpapi.ErrNoAuthor) {
+			t.Fatalf("unexpected author for %d: %v", id, err)
+		}
+	}
+	if authorCalls != 1 {
+		t.Fatalf("profile requests: %d", authorCalls)
+	}
+	for _, hash := range []string{"correct", "other"} {
+		ok, err := b.CheckInvite(ctx, chat, hash)
+		checked(t, err)
+		if ok != (hash == "correct") {
+			t.Fatalf("wrong result for %s", hash)
+		}
+	}
+}

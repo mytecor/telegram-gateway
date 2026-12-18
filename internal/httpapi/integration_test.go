@@ -524,3 +524,52 @@ func TestDynamicSubscriptionsAndWildcardACL(t *testing.T) {
 		t.Fatalf("unexpected persisted subscriptions: %v", allSub)
 	}
 }
+
+func (fixture) ChatInfo(_ context.Context, chat int64) (client.ChatInfo, error) {
+	return client.ChatInfo{ChatID: strconv.FormatInt(chat, 10), About: "example"}, nil
+}
+func (fixture) AuthorProfile(_ context.Context, _ int64, id int) (client.AuthorProfile, error) {
+	if id != 7 {
+		return client.AuthorProfile{}, httpapi.ErrNoAuthor
+	}
+	return client.AuthorProfile{AuthorID: "123", About: "bio"}, nil
+}
+func (fixture) CheckInvite(_ context.Context, chat int64, hash string) (bool, error) {
+	return chat == group && hash == "a-B_c", nil
+}
+
+func TestChatMetadata(t *testing.T) {
+	ctx := t.Context()
+	srv := httptest.NewServer(httpapi.New(nil, fixture{}, []httpapi.Access{{Name: "test", Token: "key", AllowAll: true, DenyChats: []int64{foreign}}}))
+	defer srv.Close()
+	c, err := client.New(srv.URL, "key", nil)
+	must(t, err)
+	info, err := c.ChatInfo(ctx, "-23")
+	must(t, err)
+	if info.ChatID != "-23" || info.About != "example" {
+		t.Fatal(info)
+	}
+	author, err := c.AuthorProfile(ctx, "-23", "7")
+	must(t, err)
+	if author.AuthorID != "123" || author.About != "bio" {
+		t.Fatal(author)
+	}
+	ok, err := c.CheckInvite(ctx, "-23", "a-B_c")
+	must(t, err)
+	if !ok {
+		t.Fatal("missing match")
+	}
+	_, err = c.CheckInvite(ctx, "-23", "https://t.me/+abc")
+	expectError(t, err, 400, "invalid_invite_hash")
+	_, err = c.AuthorProfile(ctx, "-23", "0")
+	expectError(t, err, 400, "invalid_message_id")
+	_, err = c.AuthorProfile(ctx, "-23", "8")
+	expectError(t, err, 404, "author_not_found")
+	denied := strconv.FormatInt(foreign, 10)
+	_, err = c.AuthorProfile(ctx, denied, "7")
+	expectError(t, err, 403, "chat_forbidden")
+	_, err = c.ChatInfo(ctx, denied)
+	expectError(t, err, 403, "chat_forbidden")
+	_, err = c.CheckInvite(ctx, denied, "abc")
+	expectError(t, err, 403, "chat_forbidden")
+}

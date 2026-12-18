@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 )
 
 var (
+	ErrNoAuthor    = errors.New("no visible user author")
 	ErrUnavailable = errors.New("chat unavailable")
 	ErrNotFound    = errors.New("media not found")
 	ErrInvalid     = errors.New("invalid Telegram request")
@@ -31,6 +33,9 @@ type Attachment interface {
 }
 
 type Telegram interface {
+	ChatInfo(context.Context, int64) (client.ChatInfo, error)
+	AuthorProfile(context.Context, int64, int) (client.AuthorProfile, error)
+	CheckInvite(context.Context, int64, string) (bool, error)
 	Chats(ctx context.Context, includeDialogs bool) ([]client.Chat, error)
 	Subscribe(ctx context.Context, chatID int64) (client.Chat, error)
 	Unsubscribe(chatID int64)
@@ -98,6 +103,9 @@ func New(db *store.Store, telegram Telegram, clients []Access) http.Handler {
 		response(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /v1/chats", s.authorize(s.chats))
+	mux.HandleFunc("GET /v1/chats/{chatId}/info", s.authorize(s.chatInfo))
+	mux.HandleFunc("GET /v1/chats/{chatId}/messages/{messageId}/author", s.authorize(s.authorProfile))
+	mux.HandleFunc("POST /v1/chats/{chatId}/invites/check", s.authorize(s.checkInvite))
 	mux.HandleFunc("PUT /v1/subscriptions/{chatId}", s.authorize(s.subscribe))
 	mux.HandleFunc("DELETE /v1/subscriptions/{chatId}", s.authorize(s.unsubscribe))
 	mux.HandleFunc("GET /v1/chats/{chatId}/messages", s.authorize(s.history))
@@ -218,6 +226,8 @@ func fail(w http.ResponseWriter, status int, code string) {
 
 func backendError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, ErrNoAuthor):
+		fail(w, 404, "author_not_found")
 	case errors.Is(err, ErrUnavailable):
 		fail(w, 503, "chat_unavailable")
 	case errors.Is(err, ErrNotFound):
@@ -478,4 +488,48 @@ func byteRange(value string, size int64) (start, length int64, ok bool) {
 		end = min(end, lastByte)
 	}
 	return start, end - start + 1, true
+}
+
+func (s *server) chatInfo(w http.ResponseWriter, r request) {
+	info, err := s.telegram.ChatInfo(r.Context(), r.chatID)
+	if err != nil {
+		backendError(w, err)
+		return
+	}
+	response(w, http.StatusOK, info)
+}
+
+func (s *server) authorProfile(w http.ResponseWriter, r request) {
+	id, err := positive(r.PathValue("messageId"))
+	if err != nil {
+		fail(w, 400, "invalid_message_id")
+		return
+	}
+	profile, err := s.telegram.AuthorProfile(r.Context(), r.chatID, id)
+	if err != nil {
+		backendError(w, err)
+		return
+	}
+	response(w, http.StatusOK, profile)
+}
+
+var inviteHash = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+func (s *server) checkInvite(w http.ResponseWriter, r request) {
+	var body struct {
+		Hash string `json:"hash"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if !inviteHash.MatchString(body.Hash) {
+		fail(w, 400, "invalid_invite_hash")
+		return
+	}
+	matches, err := s.telegram.CheckInvite(r.Context(), r.chatID, body.Hash)
+	if err != nil {
+		backendError(w, err)
+		return
+	}
+	response(w, http.StatusOK, client.InviteCheck{Matches: matches})
 }

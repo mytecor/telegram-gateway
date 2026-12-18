@@ -98,3 +98,19 @@ type LookupResult struct {
 	Status  string   `json:"status"`
 	Message *Message `json:"message,omitempty"`
 }
+
+type ChatInfo struct {
+	ChatID   string `json:"chat_id"`
+	Username string `json:"username,omitempty"`
+	About    string `json:"about"`
+}
+
+type AuthorProfile struct {
+	AuthorID string `json:"author_id"`
+	Username string `json:"username,omitempty"`
+	About    string `json:"about"`
+}
+
+type InviteCheck struct {
+	Matches bool `json:"matches"`
+}

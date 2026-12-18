@@ -53,6 +53,14 @@ The gateway retains the full journal. A request without a cursor starts at the b
 
 The media proxy streams photos up to 20 MiB and videos of any size by the media ID in the message. Each single HTTP response is bounded to 100 MiB for videos; clients should fetch larger videos with single byte `Range` requests (`206 Partial Content`) and enforce their own storage size limits. Consumers should save files they need to keep after a message is deleted.
 
+## Chat descriptions and invitations
+
+These calls use the same bearer credentials and chat permissions as history. Use a configured or subscribed chat.
+
+- `GET /v1/chats/{chatId}/info` returns the current `about` and optional public `username`.
+- `GET /v1/chats/{chatId}/messages/{messageId}/author` returns the sending user's `author_id`, `about` and optional `username`. A missing message or a post without a visible user returns `404 author_not_found`.
+- `POST /v1/chats/{chatId}/invites/check` accepts `{"hash":"example_hash"}` with the part after `t.me/+` or `t.me/joinchat/`. Keep this value out of logs. Only a confirmed match for the specified chat returns `{"matches":true}`. Expired, invalid and unrelated invitations return false. The check never joins a chat or creates an invitation.
+
 ## Tests and build checks
 
 ```sh
